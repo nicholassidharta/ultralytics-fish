@@ -251,6 +251,60 @@ class Detect(nn.Module):
         self.cv2 = self.cv3 = None
 
 
+class OverlapRefiner(nn.Module):
+    """Learn overlap-gated four-point residual sampling for P3 features."""
+
+    def __init__(self, channels):
+        super().__init__()
+        reduced = max(16, channels // 4)
+        self.reduce = nn.Conv2d(channels, reduced, 1)
+        self.gate = nn.Conv2d(reduced, 1, 1)
+        self.sample = nn.Conv2d(reduced + 1, 12, 1)
+        self.project = nn.Conv2d(reduced, channels, 1)
+        self.alpha = nn.Parameter(torch.zeros(()))
+        nn.init.zeros_(self.sample.weight)
+        nn.init.zeros_(self.sample.bias)
+        self.register_buffer("base", torch.tensor([[-1, 0], [1, 0], [0, -1], [0, 1]], dtype=torch.float32))
+
+    def forward(self, x):
+        z = self.reduce(x)
+        logits = self.gate(z)
+        gate = logits.sigmoid()
+        b, c, h, w = z.shape
+        params = self.sample(torch.cat((z, gate), 1))
+        offsets = params[:, :8].reshape(b, 4, 2, h, w).tanh() * 2
+        offset_magnitude = offsets.detach().square().sum(2).sqrt().mean()
+        offsets = offsets + self.base.view(1, 4, 2, 1, 1)
+        weights = params[:, 8:].softmax(1)
+        yy, xx = torch.meshgrid(torch.arange(h, device=z.device, dtype=z.dtype),
+                                torch.arange(w, device=z.device, dtype=z.dtype), indexing="ij")
+        grid_x = 2 * (xx + offsets[:, :, 0] + 0.5) / w - 1
+        grid_y = 2 * (yy + offsets[:, :, 1] + 0.5) / h - 1
+        grid = torch.stack((grid_x, grid_y), -1).reshape(b, 4 * h, w, 2)
+        sampled = F.grid_sample(z, grid, mode="bilinear", padding_mode="border", align_corners=False)
+        sampled = sampled.reshape(b, c, 4, h, w)
+        aggregate = (sampled * weights.unsqueeze(1)).sum(2)
+        return x + self.alpha * gate * self.project(aggregate - z), logits, offset_magnitude
+
+
+class OverlapGuidedDetect(Detect):
+    """Detect using a learned overlap-guided residual on the fine-resolution input."""
+
+    def __init__(self, nc=80, reg_max=16, end2end=False, ch=()):
+        super().__init__(nc, reg_max, end2end, ch)
+        self.refiner = OverlapRefiner(ch[0])
+
+    def forward(self, x):
+        refined, logits, offset_magnitude = self.refiner(x[0])
+        output = super().forward([refined, *x[1:]])
+        if self.training:
+            output["overlap_logits"] = logits
+            output["overlap_offset_magnitude"] = offset_magnitude
+        elif not self.export:
+            output[1]["overlap_logits"] = logits
+        return output
+
+
 class Segment(Detect):
     """YOLO Segment head for segmentation models.
 

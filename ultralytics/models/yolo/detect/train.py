@@ -168,6 +168,11 @@ class DetectionTrainer(BaseTrainer):
     def get_validator(self):
         """Return a DetectionValidator for YOLO model validation."""
         self.loss_names = "box_loss", "cls_loss", "dfl_loss"
+        from ultralytics.nn.modules import OverlapGuidedDetect
+        from ultralytics.utils.torch_utils import unwrap_model
+
+        if isinstance(unwrap_model(self.model).model[-1], OverlapGuidedDetect):
+            self.loss_names += ("overlap_raw", "overlap_scaled")
         return yolo.detect.DetectionValidator(
             self.test_loader, save_dir=self.save_dir, args=copy(self.args), _callbacks=self.callbacks
         )

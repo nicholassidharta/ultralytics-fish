@@ -548,6 +548,8 @@ class Mosaic(BaseMixTransform):
         """
         assert labels.get("rect_shape") is None, "rect and mosaic are mutually exclusive."
         assert len(labels.get("mix_labels", [])), "There are no other images for mosaic augment."
+        if "overlap_valid_mask" in labels and self.n != 4:
+            raise ValueError("Overlap mask prototype only supports four-image mosaic")
         return (
             self._mosaic3(labels) if self.n == 3 else self._mosaic4(labels) if self.n == 4 else self._mosaic9(labels)
         )  # This code is modified for mosaic3 method.
@@ -637,6 +639,7 @@ class Mosaic(BaseMixTransform):
         mosaic_labels = []
         s = self.imgsz
         yc, xc = (int(random.uniform(-x, 2 * s + x)) for x in self.border)  # mosaic center x, y
+        mask4 = np.zeros((s * 2, s * 2), dtype=np.uint8) if "overlap_valid_mask" in labels else None
         for i in range(4):
             labels_patch = labels if i == 0 else labels["mix_labels"][i - 1]
             # Load image
@@ -659,6 +662,8 @@ class Mosaic(BaseMixTransform):
                 x1b, y1b, x2b, y2b = 0, 0, min(w, x2a - x1a), min(y2a - y1a, h)
 
             img4[y1a:y2a, x1a:x2a] = img[y1b:y2b, x1b:x2b]  # img4[ymin:ymax, xmin:xmax]
+            if mask4 is not None:
+                mask4[y1a:y2a, x1a:x2a] = labels_patch["overlap_valid_mask"][y1b:y2b, x1b:x2b]
             padw = x1a - x1b
             padh = y1a - y1b
 
@@ -666,6 +671,8 @@ class Mosaic(BaseMixTransform):
             mosaic_labels.append(labels_patch)
         final_labels = self._cat_labels(mosaic_labels)
         final_labels["img"] = img4
+        if mask4 is not None:
+            final_labels["overlap_valid_mask"] = mask4
         return final_labels
 
     def _mosaic9(self, labels: dict[str, Any]) -> dict[str, Any]:
@@ -1272,6 +1279,11 @@ class RandomPerspective:
         # M is affine matrix
         # Scale for func:`box_candidates`
         img, M, scale = self.affine_transform(img, border)
+        if "overlap_valid_mask" in labels:
+            mask = labels["overlap_valid_mask"]
+            warp = cv2.warpPerspective if self.perspective else cv2.warpAffine
+            matrix = M if self.perspective else M[:2]
+            labels["overlap_valid_mask"] = warp(mask, matrix, self.size, flags=cv2.INTER_NEAREST, borderValue=0)
 
         bboxes = self.apply_bboxes(instances.bboxes, M)
 
@@ -1494,11 +1506,15 @@ class RandomFlip:
         # WARNING: two separate if and calls to random.random() intentional for reproducibility with older versions
         if self.direction == "vertical" and random.random() < self.p:
             img = np.flipud(img)
+            if "overlap_valid_mask" in labels:
+                labels["overlap_valid_mask"] = np.flipud(labels["overlap_valid_mask"])
             instances.flipud(h)
             if self.flip_idx is not None and instances.keypoints is not None:
                 instances.keypoints = np.ascontiguousarray(instances.keypoints[:, self.flip_idx, :])
         if self.direction == "horizontal" and random.random() < self.p:
             img = np.fliplr(img)
+            if "overlap_valid_mask" in labels:
+                labels["overlap_valid_mask"] = np.fliplr(labels["overlap_valid_mask"])
             instances.fliplr(w)
             if self.flip_idx is not None and instances.keypoints is not None:
                 instances.keypoints = np.ascontiguousarray(instances.keypoints[:, self.flip_idx, :])
@@ -1633,6 +1649,11 @@ class LetterBox:
             pad_img[top : top + h, left : left + w] = img
             img = pad_img
 
+        if "overlap_valid_mask" in labels:
+            mask = labels["overlap_valid_mask"]
+            if shape[::-1] != new_unpad:
+                mask = cv2.resize(mask, new_unpad, interpolation=cv2.INTER_NEAREST)
+            labels["overlap_valid_mask"] = cv2.copyMakeBorder(mask, top, bottom, left, right, cv2.BORDER_CONSTANT, value=0)
         if labels.get("ratio_pad"):
             labels["ratio_pad"] = (labels["ratio_pad"], (left, top))  # for evaluation
 
@@ -2079,6 +2100,8 @@ class Format:
                 sem_masks = torch.zeros(img.shape[0] // self.mask_ratio, img.shape[1] // self.mask_ratio)
             labels["masks"] = masks
             labels["sem_masks"] = sem_masks.float()
+        if "overlap_valid_mask" in labels:
+            labels["overlap_valid_mask"] = torch.from_numpy(np.ascontiguousarray(labels["overlap_valid_mask"]))
         labels["img"] = self._format_img(img)
         labels["cls"] = torch.from_numpy(cls) if nl else torch.zeros(nl, 1)
         labels["bboxes"] = torch.from_numpy(instances.bboxes) if nl else torch.zeros((nl, 4))
