@@ -97,10 +97,17 @@ class DetectionTrainer(BaseTrainer):
         if getattr(dataset, "rect", False) and shuffle and not np.all(dataset.batch_shapes == dataset.batch_shapes[0]):
             LOGGER.warning("'rect=True' is incompatible with DataLoader shuffle, setting shuffle=False")
             shuffle = False
+        # On Windows, InfiniteDataLoader spawns all train and val workers simultaneously at startup;
+        # avoid doubling val workers (which multiplies ~2.5 GB commit charge per spawned process).
+        num_workers = (
+            self.args.workers
+            if mode == "train"
+            else (0 if os.name == "nt" else self.args.workers * 2)
+        )
         return build_dataloader(
             dataset,
             batch=batch_size,
-            workers=self.args.workers if mode == "train" else self.args.workers * 2,
+            workers=num_workers,
             shuffle=shuffle,
             rank=rank,
             drop_last=self.args.compile and mode == "train",
