@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Any
 
 import torch
@@ -106,13 +107,124 @@ class DFLoss(nn.Module):
         ).mean(-1, keepdim=True)
 
 
-class BboxLoss(nn.Module):
-    """Criterion class for computing training losses for bounding boxes."""
+def _pairwise_iou_xyxy(box1: torch.Tensor, box2: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+    """Compute broadcastable pairwise IoU for xyxy boxes (e.g. (N, 1, 4) vs (N, M, 4))."""
+    ix1 = box1[..., 0].maximum(box2[..., 0])
+    iy1 = box1[..., 1].maximum(box2[..., 1])
+    ix2 = box1[..., 2].minimum(box2[..., 2])
+    iy2 = box1[..., 3].minimum(box2[..., 3])
+    inter = (ix2 - ix1).clamp_min(0.0) * (iy2 - iy1).clamp_min(0.0)
+    area1 = (box1[..., 2] - box1[..., 0]).clamp_min(0.0) * (box1[..., 3] - box1[..., 1]).clamp_min(0.0)
+    area2 = (box2[..., 2] - box2[..., 0]).clamp_min(0.0) * (box2[..., 3] - box2[..., 1]).clamp_min(0.0)
+    return inter / (area1 + area2 - inter + eps)
 
-    def __init__(self, reg_max: int = 16):
-        """Initialize the BboxLoss module with regularization maximum and DFL settings."""
+
+class BboxLoss(nn.Module):
+    """Criterion class for computing training losses for bounding boxes.
+
+    Supports standard CIoU (default), Wise-IoU v3 ('wiou3', Tong et al. arXiv:2301.10051),
+    and Wise-IoU v3 + crowd RepGT ('repwiou', Wang et al. CVPR 2018) with zero inference overhead.
+    """
+
+    def __init__(
+        self,
+        reg_max: int = 16,
+        bbox_loss_mode: str = "ciou",
+        wiou_alpha: float = 1.9,
+        wiou_delta: float = 3.0,
+        wiou_momentum: float = 0.01,
+        rep_weight: float = 0.0,
+        rep_sigma: float = 0.5,
+        rep_iou_thresh: float = 0.85,
+    ):
+        """Initialize the BboxLoss module with regularization maximum, DFL, WIoU-v3, and RepGT settings."""
         super().__init__()
         self.dfl_loss = DFLoss(reg_max) if reg_max > 1 else None
+        self.bbox_loss_mode = str(bbox_loss_mode).lower()
+        if self.bbox_loss_mode not in {"ciou", "wiou3", "repwiou"}:
+            raise ValueError(f"Unsupported bbox_loss_mode={bbox_loss_mode!r}; expected 'ciou', 'wiou3', or 'repwiou'")
+        self.wiou_alpha = float(wiou_alpha)
+        self.wiou_delta = float(wiou_delta)
+        self.wiou_momentum = float(wiou_momentum)
+        self.rep_weight = float(rep_weight)
+        self.rep_sigma = float(rep_sigma)
+        self.rep_iou_thresh = float(rep_iou_thresh)
+        self.register_buffer("iou_mean", torch.tensor(1.0, dtype=torch.float32))
+        self.last_rep_loss = 0.0
+
+    def _wiou_v3_loss(self, pred_boxes: torch.Tensor, target_boxes: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+        """Compute Wise-IoU v3 non-monotonic focused box loss in float32."""
+        pred = pred_boxes.float()
+        target = target_boxes.float()
+        iou = bbox_iou(pred, target, xywh=False, CIoU=False, eps=eps).clamp(0.0, 1.0)
+        l_iou = (1.0 - iou).clamp(0.0, 1.0)
+
+        b1_x1, b1_y1, b1_x2, b1_y2 = pred.chunk(4, -1)
+        b2_x1, b2_y1, b2_x2, b2_y2 = target.chunk(4, -1)
+        rho2 = ((b2_x1 + b2_x2 - b1_x1 - b1_x2).pow(2) + (b2_y1 + b2_y2 - b1_y1 - b1_y2).pow(2)) / 4.0
+        cw = (b1_x2.maximum(b2_x2) - b1_x1.minimum(b2_x1)).detach()
+        ch = (b1_y2.maximum(b2_y2) - b1_y1.minimum(b2_y1)).detach()
+        c2 = cw.pow(2) + ch.pow(2) + eps
+        r_wiou = torch.exp((rho2 / c2).clamp(0.0, 5.0))
+
+        if self.training and l_iou.numel() > 0:
+            with torch.no_grad():
+                self.iou_mean.mul_(1.0 - self.wiou_momentum).add_(self.wiou_momentum * l_iou.detach().mean())
+
+        beta = (l_iou.detach() / self.iou_mean.clamp_min(1e-4)).clamp(0.0, 10.0)
+        r = beta / (self.wiou_delta * (self.wiou_alpha ** (beta - self.wiou_delta)))
+        return r * r_wiou * l_iou
+
+    def _repgt_loss(
+        self,
+        pred_bboxes: torch.Tensor,
+        stride: torch.Tensor,
+        fg_mask: torch.Tensor,
+        gt_bboxes: torch.Tensor,
+        mask_gt: torch.Tensor,
+        target_gt_idx: torch.Tensor,
+        eps: float = 1e-7,
+    ) -> torch.Tensor:
+        """Compute Smooth-Ln IoG repulsion against the highest-overlap non-target GT neighbor."""
+        b_idx, a_idx = fg_mask.nonzero(as_tuple=True)
+        n_fg = b_idx.numel()
+        m_max = gt_bboxes.shape[1]
+        if n_fg == 0 or m_max <= 1:
+            return pred_bboxes.new_zeros((n_fg, 1), dtype=torch.float32)
+
+        device = pred_bboxes.device
+        pred_px = (pred_bboxes[b_idx, a_idx] * stride[a_idx]).float()
+        g_idx = target_gt_idx[b_idx, a_idx].long()
+        img_gts = gt_bboxes[b_idx].float()  # (N_fg, M, 4)
+        img_valid = mask_gt[b_idx].squeeze(-1).bool()  # (N_fg, M)
+
+        ar_fg = torch.arange(n_fg, device=device)
+        target_px = img_gts[ar_fg, g_idx]  # (N_fg, 4)
+        with torch.no_grad():
+            gt_gt_iou = _pairwise_iou_xyxy(target_px.unsqueeze(1), img_gts, eps=eps)
+            not_self = torch.arange(m_max, device=device).unsqueeze(0) != g_idx.unsqueeze(1)
+            cand_mask = img_valid & not_self & (gt_gt_iou < self.rep_iou_thresh)
+            pred_gt_iou = _pairwise_iou_xyxy(pred_px.detach().unsqueeze(1), img_gts, eps=eps)
+            max_iou, rep_idx = pred_gt_iou.masked_fill(~cand_mask, -1.0).max(dim=1)
+            has_rep = cand_mask.any(dim=1) & (max_iou > 0.0)
+
+        if not has_rep.any():
+            return pred_px.new_zeros((n_fg, 1), dtype=torch.float32)
+
+        rep_gt = img_gts[ar_fg, rep_idx]  # (N_fg, 4)
+        ix1 = pred_px[:, 0].maximum(rep_gt[:, 0])
+        iy1 = pred_px[:, 1].maximum(rep_gt[:, 1])
+        ix2 = pred_px[:, 2].minimum(rep_gt[:, 2])
+        iy2 = pred_px[:, 3].minimum(rep_gt[:, 3])
+        inter = (ix2 - ix1).clamp_min(0.0) * (iy2 - iy1).clamp_min(0.0)
+        rep_area = (rep_gt[:, 2] - rep_gt[:, 0]).clamp_min(0.0) * (rep_gt[:, 3] - rep_gt[:, 1]).clamp_min(0.0) + eps
+        iog = (inter / rep_area).clamp(0.0, 1.0)
+
+        sigma = self.rep_sigma
+        ln_part = -torch.log((1.0 - iog.clamp_max(sigma)).clamp_min(eps))
+        lin_part = (iog - sigma) / (1.0 - sigma) - math.log(1.0 - sigma)
+        rep_val = torch.where(iog <= sigma, ln_part, lin_part)
+        return torch.where(has_rep, rep_val, torch.zeros_like(rep_val)).unsqueeze(-1)
 
     def forward(
         self,
@@ -125,11 +237,33 @@ class BboxLoss(nn.Module):
         fg_mask: torch.Tensor,
         imgsz: torch.Tensor,
         stride: torch.Tensor,
+        gt_bboxes: torch.Tensor | None = None,
+        mask_gt: torch.Tensor | None = None,
+        target_gt_idx: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute IoU and DFL losses for bounding boxes."""
+        """Compute IoU (CIoU or WIoU-v3 + optional RepGT) and DFL/L1 losses for bounding boxes."""
         weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
-        iou = bbox_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask], xywh=False, CIoU=True)
-        loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+        if self.bbox_loss_mode in {"wiou3", "repwiou"}:
+            per_box_loss = self._wiou_v3_loss(pred_bboxes[fg_mask], target_bboxes[fg_mask]).to(dtype=weight.dtype)
+            loss_iou = (per_box_loss * weight).sum() / target_scores_sum
+        else:
+            iou = bbox_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask], xywh=False, CIoU=True)
+            loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+
+        self.last_rep_loss = 0.0
+        if (
+            self.bbox_loss_mode == "repwiou"
+            and self.rep_weight > 0.0
+            and gt_bboxes is not None
+            and mask_gt is not None
+            and target_gt_idx is not None
+        ):
+            rep_per_box = self._repgt_loss(pred_bboxes, stride, fg_mask, gt_bboxes, mask_gt, target_gt_idx).to(
+                dtype=weight.dtype
+            )
+            loss_rep = (rep_per_box * weight).sum() / target_scores_sum
+            self.last_rep_loss = float(loss_rep.detach().item())
+            loss_iou = loss_iou + self.rep_weight * loss_rep
 
         # DFL loss
         if self.dfl_loss:
@@ -333,7 +467,7 @@ class KeypointLoss(nn.Module):
 class v8DetectionLoss:
     """Criterion class for computing training losses for YOLOv8 object detection."""
 
-    def __init__(self, model, tal_topk: int = 10, tal_topk2: int | None = None):  # model must be de-paralleled
+    def __init__(self, model, tal_topk: int = 10, tal_topk2: int | None = None, branch_name: str = "one2many"):  # model must be de-paralleled
         """Initialize v8DetectionLoss with model parameters and task-aligned assignment settings."""
         device = next(model.parameters()).device  # get model device
         h = model.args  # hyperparameters
@@ -346,6 +480,7 @@ class v8DetectionLoss:
         self.no = m.nc + m.reg_max * 4
         self.reg_max = m.reg_max
         self.device = device
+        self.branch_name = branch_name
 
         self.use_dfl = m.reg_max > 1
 
@@ -357,7 +492,20 @@ class v8DetectionLoss:
             stride=self.stride.tolist(),
             topk2=tal_topk2,
         )
-        self.bbox_loss = BboxLoss(m.reg_max).to(device)
+        bbox_loss_mode = os.environ.get("FISH_BBOX_LOSS", "ciou").strip().lower()
+        rep_branch = os.environ.get("FISH_REP_BRANCH", "one2one").strip().lower()
+        apply_rep = bbox_loss_mode == "repwiou" and (rep_branch == "both" or rep_branch == branch_name)
+        rep_weight = float(os.environ.get("FISH_REP_WEIGHT", "0.25")) if apply_rep else 0.0
+        self.bbox_loss = BboxLoss(
+            m.reg_max,
+            bbox_loss_mode="repwiou" if apply_rep else ("wiou3" if bbox_loss_mode in {"wiou3", "repwiou"} else "ciou"),
+            wiou_alpha=float(os.environ.get("FISH_WIOU_ALPHA", "1.9")),
+            wiou_delta=float(os.environ.get("FISH_WIOU_DELTA", "3.0")),
+            wiou_momentum=float(os.environ.get("FISH_WIOU_MOMENTUM", "0.01")),
+            rep_weight=rep_weight,
+            rep_sigma=float(os.environ.get("FISH_REP_SIGMA", "0.5")),
+            rep_iou_thresh=float(os.environ.get("FISH_REP_IOU_THRESH", "0.85")),
+        ).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
 
     def preprocess(self, targets: torch.Tensor, batch_size: int, scale_tensor: torch.Tensor) -> torch.Tensor:
@@ -436,6 +584,9 @@ class v8DetectionLoss:
                 fg_mask,
                 imgsz,
                 stride_tensor,
+                gt_bboxes=gt_bboxes,
+                mask_gt=mask_gt,
+                target_gt_idx=target_gt_idx,
             )
 
         loss[0] *= self.hyp.box  # box gain
@@ -1147,8 +1298,12 @@ class E2ELoss:
 
     def __init__(self, model, loss_fn=v8DetectionLoss):
         """Initialize E2ELoss with one-to-many and one-to-one detection losses using the provided model."""
-        self.one2many = loss_fn(model, tal_topk=10)
-        self.one2one = loss_fn(model, tal_topk=7, tal_topk2=1)
+        if loss_fn is v8DetectionLoss:
+            self.one2many = loss_fn(model, tal_topk=10, branch_name="one2many")
+            self.one2one = loss_fn(model, tal_topk=7, tal_topk2=1, branch_name="one2one")
+        else:
+            self.one2many = loss_fn(model, tal_topk=10)
+            self.one2one = loss_fn(model, tal_topk=7, tal_topk2=1)
         self.updates = 0
         self.total = 1.0
         # init gain
@@ -1166,11 +1321,46 @@ class E2ELoss:
         loss_one2one = self.one2one.loss(one2one, batch)
         return loss_one2many[0] * self.o2m + loss_one2one[0] * self.o2o, loss_one2one[1]
 
+    def set_updates(self, updates: int) -> None:
+        """Deterministically set the decay update counter and recompute o2m/o2o weights."""
+        self.updates = max(int(updates), 0)
+        self.o2m = self.o2m_copy if self.updates == 0 else self.decay(self.updates)
+        self.o2o = max(self.total - self.o2m, 0.0)
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize E2ELoss progress counter and any stateful BboxLoss buffers (e.g. WIoU iou_mean)."""
+        state: dict[str, Any] = {
+            "updates": int(self.updates),
+            "o2m": float(self.o2m),
+            "o2o": float(self.o2o),
+        }
+        for branch_key in ("one2many", "one2one"):
+            branch = getattr(self, branch_key, None)
+            bbox_loss = getattr(branch, "bbox_loss", None)
+            if bbox_loss is not None and hasattr(bbox_loss, "iou_mean"):
+                state[f"{branch_key}_iou_mean"] = float(bbox_loss.iou_mean.detach().cpu().item())
+        return state
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore E2ELoss progress counter and BboxLoss buffers when resuming from a checkpoint."""
+        if not state:
+            return
+        if "updates" in state:
+            self.set_updates(int(state["updates"]))
+        if "o2m" in state:
+            self.o2m = float(state["o2m"])
+        if "o2o" in state:
+            self.o2o = float(state["o2o"])
+        for branch_key in ("one2many", "one2one"):
+            key = f"{branch_key}_iou_mean"
+            branch = getattr(self, branch_key, None)
+            bbox_loss = getattr(branch, "bbox_loss", None)
+            if key in state and bbox_loss is not None and hasattr(bbox_loss, "iou_mean"):
+                bbox_loss.iou_mean.fill_(float(state[key]))
+
     def update(self) -> None:
         """Update the weights for one-to-many and one-to-one losses based on the decay schedule."""
-        self.updates += 1
-        self.o2m = self.decay(self.updates)
-        self.o2o = max(self.total - self.o2m, 0)
+        self.set_updates(self.updates + 1)
 
     def decay(self, x) -> float:
         """Calculate the decayed weight for one-to-many loss based on the current update step."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import math
 import os
 import random
@@ -144,8 +145,51 @@ class BaseDataset(Dataset):
         elif self.cache == "disk" and self.check_cache_disk():
             self.cache_images()
 
+        # Optional causal previous-frame (I_{t-1}) manifest for D-CausalP3 training & validation
+        self.causal_prev_map = self._load_causal_pair_map()
+
         # Transforms
         self.transforms = self.build_transforms(hyp=hyp)
+
+    @staticmethod
+    def _load_causal_pair_map() -> dict[str, str] | None:
+        """Load verified I_t -> I_{t-1} file path mapping when FISH_CAUSAL_PAIR_MANIFEST is set."""
+        manifest_env = os.environ.get("FISH_CAUSAL_PAIR_MANIFEST", "").strip()
+        if not manifest_env:
+            return None
+        manifest_path = Path(manifest_env).resolve()
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Causal pair manifest not found: {manifest_path}")
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        root = Path(payload.get("project_root", manifest_path.parent))
+        mapping: dict[str, str] = {}
+        for item in payload.get("pairs", []):
+            curr_abs = str((root / item["im_file"]).resolve())
+            prev_abs = str((root / item["prev_im_file"]).resolve())
+            mapping[curr_abs] = prev_abs
+            mapping[curr_abs.lower()] = prev_abs
+        return mapping
+
+    def _load_prev_image(self, im_file: str, target_hw: tuple[int, int]) -> np.ndarray:
+        """Load the strictly causal I_{t-1} image and resize to match I_t's loaded shape."""
+        resolved = str(Path(im_file).resolve())
+        prev_path = self.causal_prev_map.get(resolved) or self.causal_prev_map.get(resolved.lower())
+        if prev_path is None:
+            raise KeyError(
+                f"No causal I_{{t-1}} entry found in FISH_CAUSAL_PAIR_MANIFEST for {im_file!r}. "
+                "Refusing silent fallback to prevent misaligned or unverified temporal pairs."
+            )
+        prev_im = imread(prev_path, flags=self.cv2_flag)
+        if prev_im is None:
+            raise FileNotFoundError(f"Causal previous frame not found or unreadable: {prev_path}")
+        if prev_im.ndim == 2:
+            prev_im = prev_im[..., None]
+        th, tw = int(target_hw[0]), int(target_hw[1])
+        if prev_im.shape[:2] != (th, tw):
+            prev_im = cv2.resize(prev_im, (tw, th), interpolation=cv2.INTER_LINEAR)
+            if prev_im.ndim == 2:
+                prev_im = prev_im[..., None]
+        return prev_im
 
     def get_img_files(self, img_path: str | list[str]) -> list[str]:
         """Read image files from the specified path.
@@ -397,8 +441,10 @@ class BaseDataset(Dataset):
         )  # for evaluation
         if self.rect:
             label["rect_shape"] = self.batch_shapes[self.batch[index]]
-        if os.environ.get("FISH_OVERLAP_MASK") == "1":
+        if os.environ.get("FISH_OVERLAP_MASK") == "1" or os.environ.get("FISH_AUX_OVERLAP_LOSS") == "1":
             label["overlap_valid_mask"] = np.ones(label["img"].shape[:2], dtype=np.uint8)
+        if getattr(self, "causal_prev_map", None) is not None:
+            label["prev_img"] = self._load_prev_image(label["im_file"], label["img"].shape[:2])
         return self.update_labels_info(label)
 
     def __len__(self) -> int:

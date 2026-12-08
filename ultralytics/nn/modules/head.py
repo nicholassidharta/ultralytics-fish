@@ -74,6 +74,7 @@ class Detect(nn.Module):
     strides = torch.empty(0)  # init
     legacy = False  # backward compatibility for v3/v5/v8/v9 models
     xyxy = False  # xyxy or xywh output
+    one2one_grad_scale = 0.0  # 0.0 keeps stock detach(); >0 scales one2one grads back into the neck during training
 
     def __init__(self, nc: int = 80, reg_max=16, end2end=False, ch: tuple = ()):
         """Initialize the YOLO detection layer with specified number of classes and channels.
@@ -149,8 +150,16 @@ class Detect(nn.Module):
         """Concatenates and returns predicted bounding boxes and class probabilities."""
         preds = self.forward_head(x, **self.one2many)
         if self.end2end:
-            x_detach = [xi.detach() for xi in x]
-            one2one = self.forward_head(x_detach, **self.one2one)
+            grad_scale = float(getattr(self, "one2one_grad_scale", 0.0))
+            if self.training and grad_scale > 0.0:
+                if grad_scale >= 1.0:
+                    x_o2o = x
+                else:
+                    # Straight-through forward value; backward passes scaled one2one grads into neck modules.
+                    x_o2o = [xi * grad_scale + xi.detach() * (1.0 - grad_scale) for xi in x]
+            else:
+                x_o2o = [xi.detach() for xi in x]
+            one2one = self.forward_head(x_o2o, **self.one2one)
             preds = {"one2many": preds, "one2one": one2one}
         if self.training:
             return preds

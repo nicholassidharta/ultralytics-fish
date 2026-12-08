@@ -76,6 +76,14 @@ from .conv import (
     RepConv,
     SpatialAttention,
 )
+from .fish_ablation import (
+    BiFPNConcat,
+    CausalP3Gate,
+    CausalStreamingExportWrapper,
+    ECABlock,
+    PlainConvRefineBlock,
+    StripECABlock,
+)
 from .head import (
     OBB,
     OBB26,
@@ -109,6 +117,7 @@ from .transformer import (
 
 __all__ = (
     "AIFI",
+    "BiFPNConcat",
     "C1",
     "C2",
     "C2PSA",
@@ -116,7 +125,10 @@ __all__ = (
     "C3TR",
     "CBAM",
     "CIB",
+    "CausalP3Gate",
+    "CausalStreamingExportWrapper",
     "DFL",
+    "ECABlock",
     "ELAN1",
     "MLP",
     "OBB",
@@ -167,6 +179,7 @@ __all__ = (
     "MLPBlock",
     "MSDeformAttn",
     "MaxSigmoidAttnBlock",
+    "PlainConvRefineBlock",
     "Pose",
     "Pose26",
     "Proto",
@@ -180,6 +193,7 @@ __all__ = (
     "Segment",
     "Segment26",
     "SpatialAttention",
+    "StripECABlock",
     "TorchVision",
     "TransformerBlock",
     "TransformerEncoderLayer",

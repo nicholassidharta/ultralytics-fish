@@ -1,6 +1,7 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import contextlib
+import os
 import pickle
 import re
 import types
@@ -13,11 +14,14 @@ import torch.nn as nn
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.nn.modules import (
     AIFI,
+    BiFPNConcat,
     C1,
     C2,
     C2PSA,
     C3,
     C3TR,
+    CausalP3Gate,
+    ECABlock,
     ELAN1,
     OBB,
     OBB26,
@@ -56,6 +60,7 @@ from ultralytics.nn.modules import (
     ImagePoolingAttn,
     Index,
     LRPCHead,
+    PlainConvRefineBlock,
     Pose,
     Pose26,
     RepC3,
@@ -67,6 +72,7 @@ from ultralytics.nn.modules import (
     SCDown,
     Segment,
     Segment26,
+    StripECABlock,
     TorchVision,
     WorldDetect,
     YOLOEDetect,
@@ -142,7 +148,17 @@ class BaseModel(torch.nn.Module):
             return self.loss(x, *args, **kwargs)
         return self.predict(x, *args, **kwargs)
 
-    def predict(self, x, profile=False, visualize=False, augment=False, embed=None):
+    def predict(
+        self,
+        x,
+        profile=False,
+        visualize=False,
+        augment=False,
+        embed=None,
+        prev_img=None,
+        prev_p3=None,
+        return_p3=False,
+    ):
         """Perform a forward pass through the network.
 
         Args:
@@ -151,15 +167,82 @@ class BaseModel(torch.nn.Module):
             visualize (bool): Save the feature maps of the model if True.
             augment (bool): Augment image during prediction.
             embed (list, optional): A list of layer indices to return embeddings from.
+            prev_img (torch.Tensor, optional): Previous causal frame I_{t-1} for CausalP3Gate models.
+            prev_p3 (torch.Tensor, optional): Precomputed previous raw P3 feature F_{t-1}.
+            return_p3 (bool): When True on a causal model, return (output, curr_raw_p3).
 
         Returns:
             (torch.Tensor): The last output of the model.
         """
         if augment:
             return self._predict_augment(x)
-        return self._predict_once(x, profile, visualize, embed)
+        return self._predict_once(
+            x,
+            profile=profile,
+            visualize=visualize,
+            embed=embed,
+            prev_img=prev_img,
+            prev_p3=prev_p3,
+            return_p3=return_p3,
+        )
 
-    def _predict_once(self, x, profile=False, visualize=False, embed=None):
+    @property
+    def has_causal_p3(self) -> bool:
+        """Return True if this model includes a CausalP3Gate temporal fusion layer."""
+        return getattr(self, "causal_gate_idx", None) is not None
+
+    def reset_temporal_cache(self) -> None:
+        """Clear cached P3 feature F_{t-1} at the start of a new video clip."""
+        self._cached_p3 = None
+
+    def set_streaming(self, enabled: bool = True) -> None:
+        """Enable or disable single-frame streaming P3 feature caching."""
+        self._streaming_mode = bool(enabled)
+        self._cached_p3 = None
+
+    def extract_p3_feature(self, x_prev: torch.Tensor) -> torch.Tensor:
+        """Extract detached raw P3 feature F_{t-1} from previous frame I_{t-1} under torch.no_grad().
+
+        Pauses BatchNorm running-stat updates during this reference pass so training batch
+        statistics are not double-counted by I_{t-1}.
+        """
+        gate_idx = getattr(self, "causal_gate_idx", None)
+        if gate_idx is None:
+            raise RuntimeError("extract_p3_feature called on a model without CausalP3Gate")
+        bn_modules = [
+            (m, m.track_running_stats)
+            for layer in self.model[:gate_idx]
+            for m in layer.modules()
+            if isinstance(m, nn.modules.batchnorm._BatchNorm)
+        ]
+        for bn_mod, _ in bn_modules:
+            bn_mod.track_running_stats = False
+        try:
+            with torch.no_grad():
+                y = []
+                x = x_prev
+                for m in self.model[:gate_idx]:
+                    if m.f != -1:
+                        x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]
+                    x = m(x)
+                    y.append(x if m.i in self.save else None)
+                gate_mod = self.model[gate_idx]
+                raw_p3 = x if gate_mod.f == -1 else y[gate_mod.f]
+                return raw_p3.detach()
+        finally:
+            for bn_mod, orig in bn_modules:
+                bn_mod.track_running_stats = orig
+
+    def _predict_once(
+        self,
+        x,
+        profile=False,
+        visualize=False,
+        embed=None,
+        prev_img=None,
+        prev_p3=None,
+        return_p3=False,
+    ):
         """Perform a forward pass through the network.
 
         Args:
@@ -167,19 +250,40 @@ class BaseModel(torch.nn.Module):
             profile (bool): Print the computation time of each layer if True.
             visualize (bool): Save the feature maps of the model if True.
             embed (list, optional): A list of layer indices to return embeddings from.
+            prev_img (torch.Tensor, optional): Previous causal frame I_{t-1} for CausalP3Gate models.
+            prev_p3 (torch.Tensor, optional): Cached previous raw P3 feature F_{t-1}.
+            return_p3 (bool): When True on a causal model, return (output, curr_raw_p3).
 
         Returns:
-            (torch.Tensor): The last output of the model.
+            (torch.Tensor | tuple): Model output (and raw P3 feature when return_p3=True).
         """
+        gate_idx = getattr(self, "causal_gate_idx", None)
+        if gate_idx is not None and prev_p3 is None and prev_img is not None:
+            prev_p3 = self.extract_p3_feature(prev_img)
+
         y, dt, embeddings = [], [], []  # outputs
         embed = frozenset(embed) if embed is not None else {-1}
         max_idx = max(embed)
+        curr_raw_p3 = None
         for m in self.model:
             if m.f != -1:  # if not from previous layer
                 x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]  # from earlier layers
             if profile:
                 self._profile_one_layer(m, x, dt)
-            x = m(x)  # run
+            if gate_idx is not None and m.i == gate_idx:
+                curr_raw_p3 = x
+                use_prev = prev_p3
+                if use_prev is None:
+                    cached = getattr(self, "_cached_p3", None)
+                    if getattr(self, "_streaming_mode", False) and cached is not None and cached.shape == x.shape:
+                        use_prev = cached.to(device=x.device, dtype=x.dtype)
+                    else:
+                        use_prev = x.detach()
+                if getattr(self, "_streaming_mode", False) and not self.training:
+                    self._cached_p3 = x.detach()
+                x = m(x, use_prev)
+            else:
+                x = m(x)  # run
             y.append(x if m.i in self.save else None)  # save output
             if visualize:
                 feature_visualization(x, m.type, m.i, save_dir=visualize)
@@ -187,6 +291,8 @@ class BaseModel(torch.nn.Module):
                 embeddings.append(torch.nn.functional.adaptive_avg_pool2d(x, (1, 1)).squeeze(-1).squeeze(-1))  # flatten
                 if m.i == max_idx:
                     return torch.unbind(torch.cat(embeddings, 1), dim=0)
+        if return_p3:
+            return x, curr_raw_p3
         return x
 
     def _predict_augment(self, x):
@@ -249,6 +355,8 @@ class BaseModel(torch.nn.Module):
                 if isinstance(m, RepVGGDW):
                     m.fuse()
                     m.forward = m.forward_fuse
+                if isinstance(m, BiFPNConcat):
+                    m.fuse()
                 if isinstance(m, Detect) and getattr(m, "end2end", False):
                     m.fuse()  # remove one2many head
             self.info(verbose=verbose)
@@ -332,7 +440,10 @@ class BaseModel(torch.nn.Module):
             self.criterion = self.init_criterion()
 
         if preds is None:
-            preds = self.forward(batch["img"])
+            if self.has_causal_p3 and "prev_img" in batch:
+                preds = self._predict_once(batch["img"], prev_img=batch["prev_img"])
+            else:
+                preds = self.forward(batch["img"])
         return self.criterion(preds, batch)
 
     def init_criterion(self):
@@ -394,10 +505,19 @@ class DetectionModel(BaseModel):
         self.model, self.save = parse_model(deepcopy(self.yaml), ch=ch, verbose=verbose)  # model, savelist
         self.names = {i: f"{i}" for i in range(self.yaml["nc"])}  # default names dict
         self.inplace = self.yaml.get("inplace", True)
+        self.causal_gate_idx = next((m.i for m in self.model if isinstance(m, CausalP3Gate)), None)
+        self._streaming_mode = False
+        self._cached_p3 = None
 
         # Build strides
         m = self.model[-1]  # Detect()
         if isinstance(m, Detect):  # includes all Detect subclasses like Segment, Pose, OBB, YOLOEDetect, YOLOESegment
+            env_grad_scale = os.environ.get("FISH_ONE2ONE_GRAD_SCALE")
+            m.one2one_grad_scale = (
+                float(env_grad_scale)
+                if env_grad_scale is not None and env_grad_scale != ""
+                else float(self.yaml.get("one2one_grad_scale", 0.0))
+            )
             s = 256  # 2x min stride
             m.inplace = self.inplace
 
@@ -516,7 +636,18 @@ class DetectionModel(BaseModel):
             from ultralytics.utils.overlap_loss import OverlapCriterion
 
             return OverlapCriterion(E2ELoss(self), positive_weight=20.0)
-        return E2ELoss(self) if getattr(self, "end2end", False) else v8DetectionLoss(self)
+        base_loss = E2ELoss(self) if getattr(self, "end2end", False) else v8DetectionLoss(self)
+        if os.environ.get("FISH_AUX_OVERLAP_LOSS") == "1":
+            from ultralytics.utils.overlap_loss import TrainingOnlyOverlapCriterion
+
+            p3_ch = int(self.model[-1].cv2[0][0].conv.in_channels)
+            pos_w = float(os.environ.get("FISH_AUX_OVERLAP_POS_WEIGHT", "20.0"))
+            coef = float(os.environ.get("FISH_AUX_OVERLAP_COEF", "0.1"))
+            device = next(self.parameters()).device
+            return TrainingOnlyOverlapCriterion(
+                base_loss, p3_channels=p3_ch, positive_weight=pos_w, coefficient=coef, device=device
+            )
+        return base_loss
 
 
 class OBBModel(DetectionModel):
@@ -1683,6 +1814,14 @@ def parse_model(d, ch, verbose=True):
             args = [ch[f]]
         elif m is Concat:
             c2 = sum(ch[x] for x in f)
+        elif m is BiFPNConcat:
+            c2 = sum(ch[x] for x in f)
+            dim = args[0] if args else 1
+            args = [dim, len(f), *args[1:]]
+        elif m in frozenset({StripECABlock, PlainConvRefineBlock, CausalP3Gate}):
+            c1 = ch[f]
+            c2 = c1
+            args = [c1, *args]
         elif m in frozenset(
             {
                 Detect,

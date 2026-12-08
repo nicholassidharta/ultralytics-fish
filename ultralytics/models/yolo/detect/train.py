@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 from copy import copy
 from typing import Any
@@ -74,7 +75,8 @@ class DetectionTrainer(BaseTrainer):
             (Dataset): YOLO dataset object configured for the specified mode.
         """
         gs = max(int(unwrap_model(self.model).stride.max()), 32)
-        return build_yolo_dataset(self.args, img_path, batch, self.data, mode=mode, rect=mode == "val", stride=gs)
+        val_rect = False if os.environ.get("FISH_LOCK_VAL_RECT_FALSE") == "1" else (mode == "val")
+        return build_yolo_dataset(self.args, img_path, batch, self.data, mode=mode, rect=val_rect, stride=gs)
 
     def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
         """Construct and return dataloader for the specified mode.
@@ -117,6 +119,8 @@ class DetectionTrainer(BaseTrainer):
             if isinstance(v, torch.Tensor):
                 batch[k] = v.to(self.device, non_blocking=self.device.type == "cuda")
         batch["img"] = batch["img"].float() / 255
+        if "prev_img" in batch:
+            batch["prev_img"] = batch["prev_img"].float() / 255
         if self.args.multi_scale > 0.0:
             imgs = batch["img"]
             sz = (
@@ -133,6 +137,10 @@ class DetectionTrainer(BaseTrainer):
                     math.ceil(x * sf / self.stride) * self.stride for x in imgs.shape[2:]
                 ]  # new shape (stretched to gs-multiple)
                 imgs = nn.functional.interpolate(imgs, size=ns, mode="bilinear", align_corners=False)
+                if "prev_img" in batch:
+                    batch["prev_img"] = nn.functional.interpolate(
+                        batch["prev_img"], size=ns, mode="bilinear", align_corners=False
+                    )
             batch["img"] = imgs
         return batch
 
@@ -171,7 +179,7 @@ class DetectionTrainer(BaseTrainer):
         from ultralytics.nn.modules import OverlapGuidedDetect
         from ultralytics.utils.torch_utils import unwrap_model
 
-        if isinstance(unwrap_model(self.model).model[-1], OverlapGuidedDetect):
+        if isinstance(unwrap_model(self.model).model[-1], OverlapGuidedDetect) or os.environ.get("FISH_AUX_OVERLAP_LOSS") == "1":
             self.loss_names += ("overlap_raw", "overlap_scaled")
         return yolo.detect.DetectionValidator(
             self.test_loader, save_dir=self.save_dir, args=copy(self.args), _callbacks=self.callbacks

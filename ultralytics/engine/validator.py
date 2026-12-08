@@ -217,7 +217,13 @@ class BaseValidator:
 
             # Inference
             with dt[1]:
-                preds = model(batch["img"], augment=augment)
+                raw_m = unwrap_model(model)
+                inner_m = getattr(raw_m, "model", None)
+                is_causal = getattr(raw_m, "has_causal_p3", False) or getattr(inner_m, "has_causal_p3", False)
+                if is_causal and "prev_img" in batch:
+                    preds = model(batch["img"], augment=augment, prev_img=batch["prev_img"])
+                else:
+                    preds = model(batch["img"], augment=augment)
 
             # Loss
             with dt[2]:

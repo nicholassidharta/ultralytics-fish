@@ -548,8 +548,8 @@ class Mosaic(BaseMixTransform):
         """
         assert labels.get("rect_shape") is None, "rect and mosaic are mutually exclusive."
         assert len(labels.get("mix_labels", [])), "There are no other images for mosaic augment."
-        if "overlap_valid_mask" in labels and self.n != 4:
-            raise ValueError("Overlap mask prototype only supports four-image mosaic")
+        if ("overlap_valid_mask" in labels or "prev_img" in labels) and self.n != 4:
+            raise ValueError("Overlap mask and causal prev_img pair loading only support four-image mosaic")
         return (
             self._mosaic3(labels) if self.n == 3 else self._mosaic4(labels) if self.n == 4 else self._mosaic9(labels)
         )  # This code is modified for mosaic3 method.
@@ -640,6 +640,7 @@ class Mosaic(BaseMixTransform):
         s = self.imgsz
         yc, xc = (int(random.uniform(-x, 2 * s + x)) for x in self.border)  # mosaic center x, y
         mask4 = np.zeros((s * 2, s * 2), dtype=np.uint8) if "overlap_valid_mask" in labels else None
+        prev_img4 = None
         for i in range(4):
             labels_patch = labels if i == 0 else labels["mix_labels"][i - 1]
             # Load image
@@ -649,6 +650,8 @@ class Mosaic(BaseMixTransform):
             # Place img in img4
             if i == 0:  # top left
                 img4 = np.full((s * 2, s * 2, img.shape[2]), 114, dtype=np.uint8)  # base image with 4 tiles
+                if "prev_img" in labels_patch:
+                    prev_img4 = np.full((s * 2, s * 2, img.shape[2]), 114, dtype=np.uint8)
                 x1a, y1a, x2a, y2a = max(xc - w, 0), max(yc - h, 0), xc, yc  # xmin, ymin, xmax, ymax (large image)
                 x1b, y1b, x2b, y2b = w - (x2a - x1a), h - (y2a - y1a), w, h  # xmin, ymin, xmax, ymax (small image)
             elif i == 1:  # top right
@@ -662,6 +665,8 @@ class Mosaic(BaseMixTransform):
                 x1b, y1b, x2b, y2b = 0, 0, min(w, x2a - x1a), min(y2a - y1a, h)
 
             img4[y1a:y2a, x1a:x2a] = img[y1b:y2b, x1b:x2b]  # img4[ymin:ymax, xmin:xmax]
+            if prev_img4 is not None:
+                prev_img4[y1a:y2a, x1a:x2a] = labels_patch["prev_img"][y1b:y2b, x1b:x2b]
             if mask4 is not None:
                 mask4[y1a:y2a, x1a:x2a] = labels_patch["overlap_valid_mask"][y1b:y2b, x1b:x2b]
             padw = x1a - x1b
@@ -671,6 +676,8 @@ class Mosaic(BaseMixTransform):
             mosaic_labels.append(labels_patch)
         final_labels = self._cat_labels(mosaic_labels)
         final_labels["img"] = img4
+        if prev_img4 is not None:
+            final_labels["prev_img"] = prev_img4
         if mask4 is not None:
             final_labels["overlap_valid_mask"] = mask4
         return final_labels
@@ -1279,6 +1286,13 @@ class RandomPerspective:
         # M is affine matrix
         # Scale for func:`box_candidates`
         img, M, scale = self.affine_transform(img, border)
+        if "prev_img" in labels:
+            prev_img = labels["prev_img"]
+            warp = cv2.warpPerspective if self.perspective else cv2.warpAffine
+            matrix = M if self.perspective else M[:2]
+            labels["prev_img"] = warp(
+                prev_img, matrix, self.size, flags=cv2.INTER_LINEAR, borderValue=(114, 114, 114)
+            )
         if "overlap_valid_mask" in labels:
             mask = labels["overlap_valid_mask"]
             warp = cv2.warpPerspective if self.perspective else cv2.warpAffine
@@ -1429,6 +1443,11 @@ class RandomHSV:
             hue, sat, val = cv2.split(cv2.cvtColor(img, cv2.COLOR_BGR2HSV))
             im_hsv = cv2.merge((cv2.LUT(hue, lut_hue), cv2.LUT(sat, lut_sat), cv2.LUT(val, lut_val)))
             cv2.cvtColor(im_hsv, cv2.COLOR_HSV2BGR, dst=img)  # no return needed
+            if "prev_img" in labels and labels["prev_img"].shape[-1] == 3:
+                p_img = labels["prev_img"]
+                p_h, p_s, p_v = cv2.split(cv2.cvtColor(p_img, cv2.COLOR_BGR2HSV))
+                p_hsv = cv2.merge((cv2.LUT(p_h, lut_hue), cv2.LUT(p_s, lut_sat), cv2.LUT(p_v, lut_val)))
+                cv2.cvtColor(p_hsv, cv2.COLOR_HSV2BGR, dst=p_img)
         return labels
 
 
@@ -1506,6 +1525,8 @@ class RandomFlip:
         # WARNING: two separate if and calls to random.random() intentional for reproducibility with older versions
         if self.direction == "vertical" and random.random() < self.p:
             img = np.flipud(img)
+            if "prev_img" in labels:
+                labels["prev_img"] = np.ascontiguousarray(np.flipud(labels["prev_img"]))
             if "overlap_valid_mask" in labels:
                 labels["overlap_valid_mask"] = np.flipud(labels["overlap_valid_mask"])
             instances.flipud(h)
@@ -1513,6 +1534,8 @@ class RandomFlip:
                 instances.keypoints = np.ascontiguousarray(instances.keypoints[:, self.flip_idx, :])
         if self.direction == "horizontal" and random.random() < self.p:
             img = np.fliplr(img)
+            if "prev_img" in labels:
+                labels["prev_img"] = np.ascontiguousarray(np.fliplr(labels["prev_img"]))
             if "overlap_valid_mask" in labels:
                 labels["overlap_valid_mask"] = np.fliplr(labels["overlap_valid_mask"])
             instances.fliplr(w)
@@ -1649,6 +1672,24 @@ class LetterBox:
             pad_img[top : top + h, left : left + w] = img
             img = pad_img
 
+        if "prev_img" in labels:
+            prev_im = labels["prev_img"]
+            if prev_im.shape[:2][::-1] != new_unpad:
+                prev_im = cv2.resize(prev_im, new_unpad, interpolation=self.interpolation)
+                if prev_im.ndim == 2:
+                    prev_im = prev_im[..., None]
+            if prev_im.shape[2] == 3:
+                prev_im = cv2.copyMakeBorder(
+                    prev_im, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(self.padding_value,) * 3
+                )
+            else:
+                ph, pw, pc = prev_im.shape
+                pad_prev = np.full(
+                    (ph + top + bottom, pw + left + right, pc), fill_value=self.padding_value, dtype=prev_im.dtype
+                )
+                pad_prev[top : top + ph, left : left + pw] = prev_im
+                prev_im = pad_prev
+            labels["prev_img"] = prev_im
         if "overlap_valid_mask" in labels:
             mask = labels["overlap_valid_mask"]
             if shape[::-1] != new_unpad:
@@ -2102,7 +2143,11 @@ class Format:
             labels["sem_masks"] = sem_masks.float()
         if "overlap_valid_mask" in labels:
             labels["overlap_valid_mask"] = torch.from_numpy(np.ascontiguousarray(labels["overlap_valid_mask"]))
-        labels["img"] = self._format_img(img)
+        flip_bgr = random.uniform(0, 1) > self.bgr
+        if "prev_img" in labels:
+            prev_img = labels.pop("prev_img")
+            labels["prev_img"] = self._format_img(prev_img, flip_bgr=flip_bgr)
+        labels["img"] = self._format_img(img, flip_bgr=flip_bgr)
         labels["cls"] = torch.from_numpy(cls) if nl else torch.zeros(nl, 1)
         labels["bboxes"] = torch.from_numpy(instances.bboxes) if nl else torch.zeros((nl, 4))
         if self.return_keypoint:
@@ -2125,33 +2170,13 @@ class Format:
             labels["batch_idx"] = torch.zeros(nl)
         return labels
 
-    def _format_img(self, img: np.ndarray) -> torch.Tensor:
-        """Format an image for YOLO from a Numpy array to a PyTorch tensor.
-
-        This function performs the following operations:
-        1. Ensures the image has 3 dimensions (adds a channel dimension if needed).
-        2. Transposes the image from HWC to CHW format.
-        3. Optionally reverses the color channels (e.g., BGR to RGB) based on the bgr probability.
-        4. Converts the image to a contiguous array.
-        5. Converts the Numpy array to a PyTorch tensor.
-
-        Args:
-            img (np.ndarray): Input image as a Numpy array with shape (H, W, C) or (H, W).
-
-        Returns:
-            (torch.Tensor): Formatted image as a PyTorch tensor with shape (C, H, W).
-
-        Examples:
-            >>> import numpy as np
-            >>> img = np.random.rand(100, 100, 3)
-            >>> formatted_img = self._format_img(img)
-            >>> print(formatted_img.shape)
-            torch.Size([3, 100, 100])
-        """
+    def _format_img(self, img: np.ndarray, flip_bgr: bool | None = None) -> torch.Tensor:
+        """Format an image for YOLO from a Numpy array to a PyTorch tensor."""
         if len(img.shape) < 3:
             img = img[..., None]
         img = img.transpose(2, 0, 1)
-        img = np.ascontiguousarray(img[::-1] if random.uniform(0, 1) > self.bgr and img.shape[0] == 3 else img)
+        do_flip = (random.uniform(0, 1) > self.bgr) if flip_bgr is None else flip_bgr
+        img = np.ascontiguousarray(img[::-1] if do_flip and img.shape[0] == 3 else img)
         img = torch.from_numpy(img)
         return img
 

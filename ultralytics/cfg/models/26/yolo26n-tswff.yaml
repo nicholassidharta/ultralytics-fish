@@ -1,0 +1,53 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+
+# D-TSWFF (Exp 4b full): Texture- & Strip-Guided Weighted BiFPN Neck on YOLO26n.
+# Combines fast-normalized BiFPNConcat at neck fusion nodes with 1x7 + 7x1 DWStrip + ECA
+# residual blocks at P3/8 (layer 17) and P4/16 (layer 21), feeding both one2many and one2one
+# with controlled one2one gradient flow (one2one_grad_scale=0.5).
+
+# Parameters
+nc: 1 # number of classes
+scale: n
+end2end: True # whether to use end-to-end mode
+reg_max: 1 # DFL bins
+one2one_grad_scale: 0.5 # pass scaled one2one gradients past Detect .detach() into the neck
+scales:
+  # [depth, width, max_channels]
+  n: [0.50, 0.25, 1024]
+
+# YOLO26n backbone (layers 0-10, unchanged)
+backbone:
+  # [from, repeats, module, args]
+  - [-1, 1, Conv, [64, 3, 2]] # 0-P1/2
+  - [-1, 1, Conv, [128, 3, 2]] # 1-P2/4
+  - [-1, 2, C3k2, [256, False, 0.25]]
+  - [-1, 1, Conv, [256, 3, 2]] # 3-P3/8
+  - [-1, 2, C3k2, [512, False, 0.25]]
+  - [-1, 1, Conv, [512, 3, 2]] # 5-P4/16
+  - [-1, 2, C3k2, [512, True]]
+  - [-1, 1, Conv, [1024, 3, 2]] # 7-P5/32
+  - [-1, 2, C3k2, [1024, True]]
+  - [-1, 1, SPPF, [1024, 5, 3, True]] # 9
+  - [-1, 2, C2PSA, [1024]] # 10
+
+# D-TSWFF neck (layers 11-25)
+head:
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 11
+  - [[-1, 6], 1, BiFPNConcat, [1]] # 12: weighted cat backbone P4
+  - [-1, 2, C3k2, [512, True]] # 13
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 14
+  - [[-1, 4], 1, BiFPNConcat, [1]] # 15: weighted cat backbone P3
+  - [-1, 2, C3k2, [256, True]] # 16 (P3/8-small)
+  - [-1, 1, StripECABlock, [7, 3, 0.25]] # 17 (P3/8 1x7+7x1 DWStrip + ECA)
+
+  - [-1, 1, Conv, [256, 3, 2]] # 18
+  - [[-1, 13], 1, BiFPNConcat, [1]] # 19: weighted cat head P4
+  - [-1, 2, C3k2, [512, True]] # 20 (P4/16-medium)
+  - [-1, 1, StripECABlock, [7, 3, 0.25]] # 21 (P4/16 1x7+7x1 DWStrip + ECA)
+
+  - [-1, 1, Conv, [512, 3, 2]] # 22
+  - [[-1, 10], 1, BiFPNConcat, [1]] # 23: weighted cat head P5
+  - [-1, 1, C3k2, [1024, True, 0.5, True]] # 24 (P5/32-large)
+
+  - [[17, 21, 24], 1, Detect, [nc]] # 25: Detect(P3, P4, P5)

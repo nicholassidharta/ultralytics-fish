@@ -279,6 +279,9 @@ class BaseTrainer:
         self.accumulate = max(round(self.args.nbs / self.batch_size), 1)  # accumulate loss before optimizing
         weight_decay = self.args.weight_decay * self.batch_size * self.accumulate / self.args.nbs  # scale weight_decay
         iterations = math.ceil(len(self.train_loader.dataset) / max(self.batch_size, self.args.nbs)) * self.epochs
+        raw_model = unwrap_model(self.model)
+        if getattr(raw_model, "criterion", None) is None and hasattr(raw_model, "init_criterion"):
+            raw_model.criterion = raw_model.init_criterion()
         self.optimizer = self.build_optimizer(
             model=self.model,
             name=self.args.optimizer,
@@ -627,13 +630,26 @@ class BaseTrainer:
 
         # Serialize ckpt to a byte buffer once (faster than repeated torch.save() calls)
         buffer = io.BytesIO()
+        raw_model = unwrap_model(self.model)
+        crit = getattr(raw_model, "criterion", None)
+        criterion_state = crit.state_dict() if crit is not None and hasattr(crit, "state_dict") else None
+        ema_model = unwrap_model(self.ema.ema)
+        saved_ema_criterion = getattr(ema_model, "criterion", None)
+        if saved_ema_criterion is not None:
+            ema_model.criterion = None
+        try:
+            ema_copy = deepcopy(ema_model).half()
+        finally:
+            if saved_ema_criterion is not None:
+                ema_model.criterion = saved_ema_criterion
         torch.save(
             {
                 "epoch": self.epoch,
                 "best_fitness": self.best_fitness,
                 "model": None,  # resume and final checkpoints derive from EMA
-                "ema": deepcopy(unwrap_model(self.ema.ema)).half(),
+                "ema": ema_copy,
                 "updates": self.ema.updates,
+                "criterion": criterion_state,
                 "optimizer": convert_optimizer_state_dict_to_fp16(deepcopy(self.optimizer.state_dict())),
                 "scaler": self.scaler.state_dict(),
                 "train_args": vars(self.args),  # save as dict
@@ -721,7 +737,11 @@ class BaseTrainer:
     def optimizer_step(self):
         """Perform a single step of the training optimizer with gradient clipping and EMA update."""
         self.scaler.unscale_(self.optimizer)  # unscale gradients
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
+        params = list(self.model.parameters())
+        crit = getattr(unwrap_model(self.model), "criterion", None)
+        if crit is not None and hasattr(crit, "parameters"):
+            params.extend(crit.parameters())
+        torch.nn.utils.clip_grad_norm_(params, max_norm=10.0)
         self.scaler.step(self.optimizer)
         self.scaler.update()
         self.optimizer.zero_grad()
@@ -744,6 +764,8 @@ class BaseTrainer:
             # Sync EMA buffers from rank 0 to all ranks
             for buffer in self.ema.ema.buffers():
                 dist.broadcast(buffer, src=0)
+        if self.ema and getattr(unwrap_model(self.model), "criterion", None) is not None:
+            unwrap_model(self.ema.ema).criterion = unwrap_model(self.model).criterion
         metrics = self.validator(self)
         if metrics is None:
             return None, None
@@ -885,7 +907,7 @@ class BaseTrainer:
         self.resume = resume
 
     def _load_checkpoint_state(self, ckpt):
-        """Load optimizer, scaler, EMA, and best_fitness from checkpoint."""
+        """Load optimizer, scaler, EMA, criterion schedule state, and best_fitness from checkpoint."""
         if ckpt.get("optimizer") is not None:
             self.optimizer.load_state_dict(ckpt["optimizer"])
         if ckpt.get("scaler") is not None:
@@ -894,6 +916,16 @@ class BaseTrainer:
             self.ema = ModelEMA(self.model)  # validation with EMA creates inference tensors that can't be updated
             self.ema.ema.load_state_dict(ckpt["ema"].float().state_dict())
             self.ema.updates = ckpt["updates"]
+        raw_model = unwrap_model(self.model)
+        if getattr(raw_model, "criterion", None) is None and hasattr(raw_model, "init_criterion"):
+            raw_model.criterion = raw_model.init_criterion()
+        crit = getattr(raw_model, "criterion", None)
+        if crit is not None:
+            if ckpt.get("criterion") is not None and hasattr(crit, "load_state_dict"):
+                crit.load_state_dict(ckpt["criterion"])
+            elif ckpt.get("epoch", -1) >= 0 and hasattr(crit, "set_updates"):
+                # Fallback for legacy checkpoints saved before criterion state persistence existed.
+                crit.set_updates(int(ckpt["epoch"]) + 1)
         self.best_fitness = ckpt.get("best_fitness", 0.0)
 
     def _handle_nan_recovery(self, epoch):
@@ -980,11 +1012,15 @@ class BaseTrainer:
             )
             nc = self.data.get("nc", 10)  # number of classes
             lr_fit = round(0.002 * 5 / (4 + nc), 6)  # lr0 fit equation to 6 decimal places
-            name, lr, momentum = ("MuSGD", 0.01, 0.9) if iterations > 10000 else ("AdamW", lr_fit, 0.9)
+            musgd_min_iters = int(os.environ.get("FISH_MUSGD_MIN_ITERS", "10000"))
+            name, lr, momentum = ("MuSGD", 0.01, 0.9) if iterations > musgd_min_iters else ("AdamW", lr_fit, 0.9)
             self.args.warmup_bias_lr = 0.0  # no higher than 0.01 for Adam
 
+        optimizers = {"Adam", "Adamax", "AdamW", "NAdam", "RAdam", "RMSProp", "SGD", "MuSGD", "auto"}
+        name = {x.lower(): x for x in optimizers}.get(str(name).lower())
         use_muon = name == "MuSGD"
-        for module_name, module in unwrap_model(model).named_modules():
+        raw_model = unwrap_model(model)
+        for module_name, module in raw_model.named_modules():
             for param_name, param in module.named_parameters(recurse=False):
                 fullname = f"{module_name}.{param_name}" if module_name else param_name
                 if param.ndim >= 2 and use_muon:
@@ -996,11 +1032,18 @@ class BaseTrainer:
                     g[1][fullname] = param
                 else:  # weight (with decay)
                     g[0][fullname] = param
+        crit = getattr(raw_model, "criterion", None)
+        if crit is not None and hasattr(crit, "named_parameters"):
+            for fullname, param in crit.named_parameters():
+                if not param.requires_grad:
+                    continue
+                if "bias" in fullname:
+                    g[2][fullname] = param
+                else:
+                    g[0][fullname] = param
         if not use_muon:
             g = [x.values() for x in g[:3]]  # convert to list of params
 
-        optimizers = {"Adam", "Adamax", "AdamW", "NAdam", "RAdam", "RMSProp", "SGD", "MuSGD", "auto"}
-        name = {x.lower(): x for x in optimizers}.get(name.lower())
         if name in {"Adam", "Adamax", "AdamW", "NAdam", "RAdam"}:
             optim_args = dict(lr=lr, betas=(momentum, 0.999), weight_decay=0.0)
         elif name == "RMSProp":
@@ -1019,12 +1062,13 @@ class BaseTrainer:
         g[1] = {"params": g[1], **optim_args, "weight_decay": 0.0, "param_group": "bn"}
         muon, sgd = (0.2, 1.0)
         if use_muon:
-            num_params[0] = len(g[3])  # update number of params
+            num_params[0] = len(g[3]) + len(g[0]["params"])  # update number of params
             g[3] = {"params": g[3], **optim_args, "weight_decay": decay, "use_muon": True, "param_group": "muon"}
             import re
 
-            # higher lr for certain parameters in MuSGD when funetuning
-            pattern = re.compile(r"(?=.*23)(?=.*cv3)|proto\.semseg")
+            # Higher lr for Detect classification head (cv3) in MuSGD, using actual Detect layer index.
+            detect_idx = len(raw_model.model) - 1 if hasattr(raw_model, "model") else 23
+            pattern = re.compile(rf"(?=.*model\.{detect_idx}\.)(?=.*cv3)|proto\.semseg")
             g_ = []  # new param groups
             for x in g:
                 p = x.pop("params")
